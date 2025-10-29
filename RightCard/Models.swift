@@ -12,6 +12,7 @@ import Combine
 // MARK: - Merchant Categories
 enum MerchantCategory: String, CaseIterable, Identifiable, Codable {
     case grocery = "grocery"
+    case wholeFoods = "whole_foods"
     case gasStation = "gas_station"
     case restaurant = "restaurant"
     case retail = "retail"
@@ -26,6 +27,7 @@ enum MerchantCategory: String, CaseIterable, Identifiable, Codable {
     var displayName: String {
         switch self {
         case .grocery: return "Grocery Stores"
+        case .wholeFoods: return "Whole Foods"
         case .gasStation: return "Gas Stations"
         case .restaurant: return "Restaurants"
         case .retail: return "Retail"
@@ -40,6 +42,7 @@ enum MerchantCategory: String, CaseIterable, Identifiable, Codable {
     var icon: String {
         switch self {
         case .grocery: return "cart.fill"
+        case .wholeFoods: return "leaf.fill"
         case .gasStation: return "fuelpump.fill"
         case .restaurant: return "fork.knife"
         case .retail: return "bag.fill"

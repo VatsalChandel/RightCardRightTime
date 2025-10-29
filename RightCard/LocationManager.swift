@@ -9,6 +9,7 @@ import Foundation
 import CoreLocation
 import MapKit
 import Combine
+import UserNotifications
 
 @MainActor
 class LocationManager: NSObject, ObservableObject {
@@ -16,13 +17,13 @@ class LocationManager: NSObject, ObservableObject {
     
     // MARK: - Distance Configuration (in feet)
     /// Distance threshold for location updates (feet)
-    private let locationUpdateDistance: Double = 33        // Update every 33 feet
+    private let locationUpdateDistance: Double = 80        // Update every 33 feet
     
     /// Search radius for finding businesses (feet)
-    private let searchRadiusFeet: Double = 500           // Search within 6562 feet radius
+    private let searchRadiusFeet: Double = 200           // Search within 6562 feet radius
     
     /// Maximum distance to include businesses in initial results (feet)
-    private let maxBusinessDistance: Double = 500        // Max distance for businesses (6562 feet)
+    private let maxBusinessDistance: Double = 200        // Max distance for businesses (6562 feet)
     
     /// Final filter distance for refined results (feet)
     private let finalFilterDistance: Double = 150        // Final filter distance (1640 feet)
@@ -35,12 +36,20 @@ class LocationManager: NSObject, ObservableObject {
     @Published var nearbyBusinesses: [BusinessLocation] = []
     @Published var isSearchingForBusinesses = false
     @Published var errorMessage: String?
+    @Published var notificationAuthorizationStatus: UNAuthorizationStatus = .notDetermined
+    
+    // Track previously notified businesses to avoid spam
+    private var notifiedBusinesses: Set<String> = []
     
     override init() {
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.distanceFilter = locationUpdateDistance / metersToFeet // Convert feet to meters for API
+        
+        Task {
+            await checkNotificationPermission()
+        }
     }
     
     func requestLocationPermission() {
@@ -57,6 +66,26 @@ class LocationManager: NSObject, ObservableObject {
     
     func stopLocationUpdates() {
         locationManager.stopUpdatingLocation()
+    }
+    
+    func requestNotificationPermission() async {
+        let center = UNUserNotificationCenter.current()
+        do {
+            let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            await MainActor.run {
+                notificationAuthorizationStatus = granted ? .authorized : .denied
+            }
+        } catch {
+            print("❌ Failed to request notification permission: \(error)")
+        }
+    }
+    
+    private func checkNotificationPermission() async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        await MainActor.run {
+            notificationAuthorizationStatus = settings.authorizationStatus
+        }
     }
     
     func refreshNearbyBusinesses() async {
@@ -76,12 +105,82 @@ class LocationManager: NSObject, ObservableObject {
             let businesses = try await findNearbyBusinesses(at: location)
             print("📍 Found \(businesses.count) nearby businesses")
             nearbyBusinesses = businesses
+            
+            // Send notifications for very close businesses
+            await sendNotificationForNearbyBusinesses(businesses)
         } catch {
             print("❌ Search failed: \(error.localizedDescription)")
             errorMessage = "Failed to find nearby businesses: \(error.localizedDescription)"
         }
         
         isSearchingForBusinesses = false
+    }
+    
+    private func sendNotificationForNearbyBusinesses(_ businesses: [BusinessLocation]) async {
+        print("🔔 Checking if we should send notifications...")
+        print("🔔 Total businesses found: \(businesses.count)")
+        
+        guard notificationAuthorizationStatus == .authorized else {
+            print("📵 Notifications not authorized - cannot send notifications")
+            return
+        }
+        
+        print("✅ Notifications are authorized")
+        
+        // Filter to very close businesses (within 100 feet) that we haven't notified about recently
+        let businessesWithin100Feet = businesses.filter { $0.distance <= 100 }
+        print("🔔 Businesses within 100 feet: \(businessesWithin100Feet.count)")
+        
+        if businessesWithin100Feet.isEmpty {
+            print("🔔 No businesses within 100 feet - no notifications to send")
+            return
+        }
+        
+        // Log each business within 100 feet
+        for business in businessesWithin100Feet {
+            print("🔔 Business within 100ft: \(business.name) - \(Int(business.distance)) feet")
+        }
+        
+        let veryCloseBusinesses = businessesWithin100Feet
+            .filter { !notifiedBusinesses.contains($0.name) } // Haven't notified recently
+        
+        print("🔔 Businesses we haven't notified about recently: \(veryCloseBusinesses.count)")
+        
+        if veryCloseBusinesses.isEmpty {
+            print("🔔 All nearby businesses have already been notified about - no new notifications")
+            return
+        }
+        
+        // Take the closest business for notification
+        guard let closestBusiness = veryCloseBusinesses.first else { 
+            print("🔔 No closest business found - this shouldn't happen")
+            return 
+        }
+        
+        print("📱 WILL DELIVER NOTIFICATION for: \(closestBusiness.name) at \(Int(closestBusiness.distance)) feet away")
+        
+        let content = UNMutableNotificationContent()
+        content.title = "Nearby Business"
+        content.body = "\(closestBusiness.name) is \(Int(closestBusiness.distance)) feet away"
+        content.sound = .default
+        
+        // Add to notified set to avoid spam
+        notifiedBusinesses.insert(closestBusiness.name)
+        print("🔔 Added \(closestBusiness.name) to notified businesses list")
+        
+        // Create request
+        let request = UNNotificationRequest(
+            identifier: "nearby-business-\(UUID().uuidString)",
+            content: content,
+            trigger: nil // Send immediately
+        )
+        
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+            print("✅ NOTIFICATION DELIVERED SUCCESSFULLY for \(closestBusiness.name)")
+        } catch {
+            print("❌ Failed to send notification: \(error)")
+        }
     }
     
     private func findNearbyBusinesses(at location: CLLocation) async throws -> [BusinessLocation] {
@@ -301,8 +400,12 @@ class LocationManager: NSObject, ObservableObject {
             // Try to categorize by name keywords - enhanced detection
             let name = mapItem.name?.lowercased() ?? ""
             
+            // Special case: Whole Foods detection first (before general grocery)
+            if name.contains("whole foods") {
+                return .wholeFoods
+            
             // Food & Restaurants - expanded keywords
-            if name.contains("restaurant") || name.contains("cafe") || name.contains("food") ||
+            } else if name.contains("restaurant") || name.contains("cafe") || name.contains("food") ||
                name.contains("sandwich") || name.contains("sub") || name.contains("deli") ||
                name.contains("pizza") || name.contains("burger") || name.contains("taco") ||
                name.contains("sushi") || name.contains("grill") || name.contains("kitchen") ||
